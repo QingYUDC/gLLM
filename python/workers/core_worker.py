@@ -29,7 +29,7 @@ Every PP-0 TP rank runs its own core on the same inputs, so the ranks of a
 stage stay in lockstep; only the frontend poller sends output.
 
 With pipeline parallelism the first stage forwards each plan to the same TP
-rank of every later stage, as a :class:`SchedulePayload` that also carries
+rank of every later stage, as a msgpack ``StagePayload`` that also carries
 the plan's request column, state commands and snapshot blocks. Every stage
 keeps a ``LastTokens`` array: the last stage samples into it, and earlier
 stages receive each step's tokens and scatter them by request.
@@ -46,6 +46,7 @@ import torch
 from logger import logger
 
 from gllm._engine_core import EngineCore, WireRequest
+from gllm.distributed import wire
 from gllm.distributed.parallel_state import (
     get_pp_size,
     get_world_size,
@@ -59,14 +60,12 @@ from gllm.runtime.async_runtime import LastTokens
 from gllm.runtime.core_plan import DeviceStep, PlanStaging
 from gllm.runtime.input_data import InputData
 from gllm.runtime.sleep_mode import KV_CACHE_TAG
-from gllm.scheduling.distributed import (
-    SchedulePayload,
-    build_register,
-)
-from gllm.workers.worker import Worker
+from gllm.workers.worker import COMPILE_GRAMMAR_CMD, Worker
 
 # How long an idle worker blocks waiting for input before it looks again.
 IDLE_WAIT_MS = 100
+# The same while a request waits for its grammar to compile.
+COMPILE_WAIT_MS = 1
 
 
 @dataclass
@@ -270,20 +269,11 @@ class CoreWorker(Worker):
         for seq_id, idx, ok in unpins:
             self.core.unpin(seq_id, idx, ok)
 
-    def _apply_disagg_events(self, events) -> None:
-        Worker._apply_disagg_events(self, events)
-        if not events:
-            return
-        # A request whose embeddings are still arriving prefills only up to
-        # its first missing one.
-        mr = self.model_runner
-        seq_ids = [seq.seq_id for seq, _ in events.admits]
-        seq_ids += [seq_id for seq_id, *_ in events.emb_ready]
-        seq_ids += [seq_id for seq_id, _ in events.refetch]
-        for seq_id in dict.fromkeys(seq_ids):
-            seq = self._waiting.get(seq_id)
-            if seq is not None:
-                self.core.set_prefill_limit(seq_id, mr.disagg_prefill_limit(seq))
+    def _disagg_landed(self, emb_ready) -> None:
+        """Rows an outside encoder wrote: a request whose rows are still
+        arriving prefills only up to its first missing one."""
+        for seq_id, idx, _lo, hi, final in emb_ready:
+            self.core.media_landed(seq_id, idx, hi, final)
 
     # ---- frontend -------------------------------------------------------
 
@@ -320,11 +310,14 @@ class CoreWorker(Worker):
         return {
             "placeholders": media.core_placeholders(),
             "segments": [] if table is None else np.asarray(table, dtype=np.int64).ravel().tolist(),
+            # Items an outside encoder fills: prefill waits for their rows.
+            "remote_spans": getattr(seq, "_remote_spans", None) or [],
         }
 
     def _ready_for_memory_cmd(self) -> bool:
         ready = (
             self.core.idle() and not self._launched and self.core.num_live_requests() == 0
+            and not self._compiling
         )
         if ready:
             self._retire_dummies(0)
@@ -340,14 +333,14 @@ class CoreWorker(Worker):
                 logger.info("Sleep mode: dropped %d cached prefix/media slots", dropped)
         return Worker._sleep_memory(self, allocator, tags)
 
-    def check_abort_seqs(self):
-        """Aborts are applied by the core inside ``tick``."""
-
     def run_pp0(self):
         if self._idle():
             # Nothing to run: block on the front end instead of spinning. The
             # TP peers block in the fan-out receive meanwhile.
             self.comm.wait_for_input(IDLE_WAIT_MS)
+        elif self._compiling and not self._dp and self._polls_frontend() and self._no_steps():
+            # Only grammars under way: look again soon, without spinning.
+            self.comm.wait_for_input(COMPILE_WAIT_MS)
         self.recv_ipc_package()
         self._dp_joined = False
         self.core.tick(self)
@@ -375,9 +368,13 @@ class CoreWorker(Worker):
         return not self._dp or self._dp_world_idle
 
     def _nothing_to_run(self) -> bool:
+        return not self._compiling and self._no_steps()
+
+    def _no_steps(self) -> bool:
+        """Whether only the front end's input or a grammar can bring work."""
         return (
             self._disagg_coord is None
-            and self._pending_memory_cmd is None
+            and (self._pending_memory_cmd is None or bool(self._compiling))
             and not self._launched
             and self.core.idle()
             and self.core.num_live_requests() == 0
@@ -421,7 +418,7 @@ class CoreWorker(Worker):
         mr.future_map.set_rows([-1], mr.forward_stream)
         mr.prepare_input_cpu(input_data)
         if self._pipelined:
-            self.comm.send_schedule_payload(SchedulePayload(
+            self.comm.send_schedule_payload(wire.StagePayload(
                 dp_counts=counts, dp_padded_size=padded, dp_dummy_size=1,
             ))
         mr.prepare_input_gpu()
@@ -480,6 +477,28 @@ class CoreWorker(Worker):
             line += " spec_steps: %d spec_exits: %d exit_wait_ms: %.1f" % (
                 launched, leaves, waited / 1000.0)
         logger.info(line)
+        if self.model_runner.mtp_enabled:
+            self._log_spec_accept()
+
+    def _log_spec_accept(self) -> None:
+        """Draft acceptance of the verify rows collected since the last log.
+
+        Draft acceptance rate = accepted / (drafts * k); mean acceptance
+        length = 1 + accepted / drafts (the 1 is the target's bonus token);
+        per-position rate i = share of drafts accepting past position i.
+        """
+        drafts, accepted, per_pos = self.core.take_spec_accept()
+        if drafts:
+            k = self.model_runner.speculative_num_draft_tokens
+            logger.info(
+                "MTP metrics: Mean acceptance length: %.2f, Accepted: %d tokens, "
+                "Drafted: %d tokens, Per-position acceptance rate: %s, "
+                "Draft acceptance rate: %.1f%%",
+                1.0 + accepted / drafts, accepted, drafts * k,
+                ", ".join(f"{n / drafts:.3f}" for n in per_pos),
+                100.0 * accepted / (drafts * k),
+            )
+        self.model_runner.log_mtp_tie_overflow()
 
     # ---- runner protocol (called by EngineCore.tick) ---------------------
 
@@ -600,12 +619,11 @@ class CoreWorker(Worker):
 
     def _send_plan(self, plan, dp_counts=None, dp_padded_size=None) -> None:
         """Forward the step to the later pipeline stages."""
-        mr = self.model_runner
         frees, self._follower_frees = self._follower_frees, []
-        payload = SchedulePayload(
+        payload = wire.StagePayload(
             plan=plan.words.tobytes(),
-            registers=[build_register(self._waiting[seq_id], mr.use_mm)
-                       for _, seq_id in plan["admitted"]],
+            registers=wire.encode_registers(
+                [self._waiting[seq_id] for _, seq_id in plan["admitted"]]),
             frees=frees,
             dp_counts=dp_counts,
             dp_padded_size=dp_padded_size,
@@ -617,7 +635,7 @@ class CoreWorker(Worker):
         if not self._follower_frees:
             return
         frees, self._follower_frees = self._follower_frees, []
-        self.comm.send_schedule_payload(SchedulePayload(frees=frees))
+        self.comm.send_schedule_payload(wire.StagePayload(frees=frees))
 
     def _launch_speculative(self, plan, seqs, num_decode) -> _Launched:
         """A verify step for the decode prefix, with any prefill rows fused."""
@@ -631,7 +649,7 @@ class CoreWorker(Worker):
             if plan["chain"]:
                 mr.mtp_async_remap(num_decode)
             if prefill:
-                completion = mr.step_once_mtp_mixed(decode, prefill, async_publish=True)
+                completion = mr.step_once_mtp_mixed(decode, prefill)
             else:
                 mr.prepare_input_mtp(decode)
                 completion = mr.step_once_mtp_async()
@@ -712,11 +730,8 @@ class CoreWorker(Worker):
         as ``_logprob_rows``, and the prompt logprobs it completed."""
         if max(entry.logprobs, default=-1) < 0 and max(entry.prompt_logprobs, default=-1) < 0:
             return None, None
-        sidecar = self.comm.recv_tokens(block=True)
-        if not (isinstance(sidecar, tuple) and len(sidecar) == 3
-                and sidecar[0] == "overlap_logprobs"):
-            raise RuntimeError(f"invalid PP logprobs sidecar: {sidecar!r}")
-        _, logprobs, prompt_logprobs = sidecar
+        sidecar = self.comm.recv_logprobs()
+        logprobs, prompt_logprobs = sidecar.rows, sidecar.prompt
         rows = [None] * len(entry.seqs)
         for i, n in enumerate(entry.logprobs):
             if logprobs is None or not (entry.samples[i] and n >= 0):
@@ -767,12 +782,19 @@ class CoreWorker(Worker):
         """Apply one payload; return the step it carries as ``(seqs, plan,
         payload)`` (``seqs`` is the input of a DP filler step), if any."""
         payload = self.comm.recv_schedule_payload()
+        while payload is not None and payload.control_cmd == COMPILE_GRAMMAR_CMD:
+            if is_last_pp_rank():
+                self.model_runner.grammars.compile(*payload.control_data)
+            payload = self.comm.recv_schedule_payload()
         if payload is None:
             return None
         if payload.control_cmd != 0:
             # Sleep and wake come once stage 0 is idle; settle this stage too.
             self._retire(0)
-            self._apply_control_cmd(payload.control_cmd, payload.control_data)
+            data = payload.control_data
+            # Sleep-mode tags arrive as a list.
+            self._apply_control_cmd(
+                payload.control_cmd, tuple(data) if isinstance(data, list) else data)
         for seq_id in payload.frees:
             self._drop(seq_id)
         if payload.dp_dummy_size > 0:
@@ -800,6 +822,11 @@ class CoreWorker(Worker):
         for seq_id, req in released:
             mr.free_follower_state(seq_id, req)
         for req, seq in admitted:
+            spec = seq.structured
+            if spec is not None and seq.structured_output is None:
+                seq.structured_output = wire.structured_output(spec)
+                if is_last_pp_rank():
+                    mr.grammars.request(seq)
             mr.sampler.bind(req, seq)
         return seqs
 
@@ -865,7 +892,7 @@ class CoreWorker(Worker):
                 data = mr.take_prompt_logprobs(int(reqs[i]))
                 if data is not None:
                     prompt[int(reqs[i])] = data
-            self.comm.send_tokens(("overlap_logprobs", logprobs, prompt))
+            self.comm.send_logprobs(wire.StageLogprobs(logprobs, prompt))
         self._in_flight.append((copy_done, input_data))
         self._retire(self._lag)
 

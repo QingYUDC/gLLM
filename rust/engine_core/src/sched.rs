@@ -46,6 +46,34 @@ struct Batch {
 }
 
 /// Output slots reserved at launch, filled at completion.
+/// Draft acceptance of collected verify rows.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct SpecAccept {
+    /// Verify rows collected: one draft of `k` tokens each.
+    pub drafts: u64,
+    /// Accepted draft tokens.
+    pub accepted: u64,
+    /// Drafts whose accepted length reached position `i`.
+    pub per_pos: Vec<u64>,
+}
+
+impl SpecAccept {
+    /// A verify row of window `width` (1 + k) emitting `emitted` tokens:
+    /// its accepted drafts and the target's bonus.
+    fn note(&mut self, width: usize, emitted: usize) {
+        let k = width - 1;
+        if self.per_pos.len() < k {
+            self.per_pos.resize(k, 0);
+        }
+        let accepted = emitted.saturating_sub(1).min(k);
+        self.drafts += 1;
+        self.accepted += accepted as u64;
+        for n in &mut self.per_pos[..accepted] {
+            *n += 1;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Deferred {
     idx: usize,
@@ -136,6 +164,8 @@ pub struct Core {
     /// Speculative steps launched, times a plain step had to wait for the
     /// speculative step in flight, and the microseconds spent collecting it.
     pub spec_stats: (u64, u64, u64),
+    /// Draft acceptance since the last `take_spec_accept`.
+    pub spec_accept: SpecAccept,
     barrier_epoch: u64,
     follower_frees: Vec<u64>,
 
@@ -224,6 +254,7 @@ impl Core {
             recovery_ids: BTreeSet::new(),
             num_preempted: 0,
             spec_stats: (0, 0, 0),
+            spec_accept: SpecAccept::default(),
             barrier_epoch: 0,
             follower_frees: Vec::new(),
             in_flight: VecDeque::new(),
@@ -309,6 +340,16 @@ impl Core {
     /// Describe each step's multimodal prefill rows in its plan.
     pub fn set_mm_rows(&mut self, cfg: MmRowsConfig) {
         self.mm_rows = Some(cfg);
+    }
+
+    /// Rows `[0, rows)` of media item `idx` of request `seq_id` landed
+    /// from an outside encoder (`done`: all of them); its prefill may go up
+    /// to the first row still missing. Unknown requests are ignored: the
+    /// request may have finished.
+    pub fn media_landed(&mut self, seq_id: u64, idx: usize, rows: usize, done: bool) {
+        if let Some(&r) = self.by_seq.get(&seq_id) {
+            self.rq_mut(r).note_arrival(idx, rows, done);
+        }
     }
 
     /// Bound how far a request's prefill may advance, or lift the bound.
@@ -616,6 +657,9 @@ impl Core {
                 continue;
             }
             let row = &rows[d.idx];
+            if d.width > 1 {
+                self.spec_accept.note(d.width, row.len());
+            }
             let mut req = self.reqs[d.req as usize].take().unwrap();
             if req.pending != d.width || req.tokens.len() != d.pos || row.is_empty() {
                 self.reqs[d.req as usize] = Some(req);
@@ -1833,5 +1877,20 @@ impl Core {
             None => self.drain(rn)?,
         }
         self.build(rn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SpecAccept;
+
+    #[test]
+    fn spec_accept_counts_drafts_and_positions() {
+        let mut a = SpecAccept::default();
+        // k = 3: one row accepts 2 drafts (+ bonus), one none, one all.
+        a.note(4, 3);
+        a.note(4, 1);
+        a.note(4, 4);
+        assert_eq!(a, SpecAccept { drafts: 3, accepted: 5, per_pos: vec![2, 2, 1] });
     }
 }

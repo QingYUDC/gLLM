@@ -287,7 +287,7 @@ impl EngineCore {
 
     #[pyo3(signature = (seq_id, tokens, finish_tokens, output_len, ignore_eos,
         *, hash_prompt=None, logprobs=-1, prompt_logprobs=-1, temperature=0.0, top_p=1.0, top_k=-1, repetition_penalty=1.0, mrope_delta=0, media=Vec::new(),
-        placeholders=None, segments=Vec::new(), report_prompt=false))]
+        placeholders=None, segments=Vec::new(), report_prompt=false, remote_spans=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn add_request(
         &mut self,
@@ -308,13 +308,14 @@ impl EngineCore {
         placeholders: Option<(Vec<u32>, Vec<u32>, Vec<u32>)>,
         segments: Vec<i64>,
         report_prompt: bool,
+        remote_spans: Vec<(usize, usize)>,
     ) -> PyResult<()> {
         let sampling = self.sampling(seq_id, temperature, top_p, top_k)?;
         let (pos, item, row) = placeholders.unwrap_or_default();
         let layout = MediaLayout { pos, item, row, segments };
         let extras = Extras {
             hash_prompt, logprobs, prompt_logprobs, sampling, repetition_penalty, mrope_delta, media, layout,
-            report_prompt,
+            report_prompt, remote_spans,
         };
         self.core
             .add_request(seq_id, tokens, finish_tokens, output_len, ignore_eos, extras)
@@ -324,7 +325,7 @@ impl EngineCore {
     /// Admit a decoded front-end request straight from its record: no Python
     /// copy of its prompt. A request with media passes its prepared layout
     /// as `add_request` takes it.
-    #[pyo3(signature = (req, *, mrope_delta=0, media=Vec::new(), placeholders=None, segments=Vec::new()))]
+    #[pyo3(signature = (req, *, mrope_delta=0, media=Vec::new(), placeholders=None, segments=Vec::new(), remote_spans=Vec::new()))]
     fn add_wire_request(
         &mut self,
         req: PyRef<'_, WireRequest>,
@@ -332,6 +333,7 @@ impl EngineCore {
         media: Vec<(u64, usize, usize, usize)>,
         placeholders: Option<(Vec<u32>, Vec<u32>, Vec<u32>)>,
         segments: Vec<i64>,
+        remote_spans: Vec<(usize, usize)>,
     ) -> PyResult<()> {
         let r = &req.req;
         let (pos, item, row) = placeholders.unwrap_or_default();
@@ -346,6 +348,7 @@ impl EngineCore {
             layout: MediaLayout { pos, item, row, segments },
             // The front end submitted placeholders an encoder expands.
             report_prompt: r.disagg_items.is_some(),
+            remote_spans,
         };
         self.core
             .add_request(
@@ -353,6 +356,12 @@ impl EngineCore {
                 r.ignore_eos, extras,
             )
             .map_err(err)
+    }
+
+    /// Rows `[0, rows)` of media item `idx` of request `seq_id` landed
+    /// from an outside encoder; `done` when all of them did.
+    fn media_landed(&mut self, seq_id: u64, idx: usize, rows: usize, done: bool) {
+        self.core.media_landed(seq_id, idx, rows, done);
     }
 
     /// Bound a request's prefill at `limit` tokens; `None` lifts the bound.
@@ -499,6 +508,13 @@ impl EngineCore {
         self.core.spec_stats
     }
 
+    /// `(drafts, accepted draft tokens, per-position accept counts)` of the
+    /// verify rows collected since the last call.
+    fn take_spec_accept(&mut self) -> (u64, u64, Vec<u64>) {
+        let a = std::mem::take(&mut self.core.spec_accept);
+        (a.drafts, a.accepted, a.per_pos)
+    }
+
     #[getter]
     fn cache_stats(&self) -> (usize, usize) {
         (self.core.kv.num_allocated_pages, self.core.kv.num_hit_pages)
@@ -527,6 +543,7 @@ fn encode_output<'py>(
 fn _engine_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<EngineCore>()?;
     m.add_class::<crate::python_arena::ArenaCore>()?;
+    m.add_class::<crate::python_arena::MediaStaging>()?;
     m.add_class::<crate::python_follower::Followers>()?;
     m.add_class::<crate::python_follower::FollowerSeq>()?;
     m.add_function(wrap_pyfunction!(crate::python_staging::encode_host_rows, m)?)?;
@@ -535,6 +552,7 @@ fn _engine_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(crate::python_staging::sampling_params, m)?)?;
     m.add_function(wrap_pyfunction!(encode_output, m)?)?;
     m.add_class::<WireRequest>()?;
+    m.add_class::<crate::python_weights::Checkpoint>()?;
     m.add_function(wrap_pyfunction!(crate::python_wire::decode_input, m)?)?;
     Ok(())
 }

@@ -312,8 +312,10 @@ The core schedules for `pp_size` stages: at most
 `pp_size` steps scheduled ahead, decode requests rotating through `pp_size`
 cohorts, and a step collected `pp_size + 2` launches after it.
 
-Stage 0 forwards each plan to the same TP rank of every later stage as the
-existing `SchedulePayload`, so later stages keep their `FollowerSeq` mirror.
+Stage 0 forwards each plan to the same TP rank of every later stage in a
+msgpack `StagePayload` (`python/distributed/wire.py`), with a msgpack
+`Register` for each request the plan admits, so later stages keep their
+`FollowerSeq` mirror (decoded by the core's `Followers`).
 The payload's row inputs are the plan's (`-(req + 1)` for a device row), and
 it also carries the plan's `req` column, its state commands and its snapshot
 blocks: every stage runs the state commands on its own layers and writes the
@@ -350,6 +352,20 @@ The core schedules every model family the engine serves.
   prefill may advance.
 - Prompt logprobs (such requests skip prefix hits).
 - Pipeline parallelism through the forwarded plan and per-step feedback events.
+
+## Checkpoint loading
+
+`weights.rs` reads safetensors shards for the loaders in `python/models`. It
+packs the tensors into windows of about 256 MB in file order, this rank's
+layers and experts apart from the rest, and fills a buffer with a window using
+parallel reads. `python/runtime/checkpoint.py` copies windows to the GPU
+through two pinned buffers and keeps recent ones, up to 4 GiB; a tensor lookup
+returns a view of one, so slicing and fusing run on the GPU. The windows live
+in a memory pool of their own, which goes back to the device after loading.
+
+The front end reads the shards into the page cache as soon as it starts the
+workers (`rust/frontend/src/prefetch.rs`), while they import their packages.
+It skips a checkpoint larger than 80% of the available memory.
 
 ## Running the core
 
