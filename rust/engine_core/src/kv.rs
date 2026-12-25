@@ -92,7 +92,7 @@ impl KvCache {
                 let ssm = s.kind == StateKind::Ssm;
                 let working = arena.register(s.span, true)?;
                 let snapshot = if ssm { Some(arena.register(s.span, true)?) } else { None };
-                if arena.allocate(working, 1, Some(DUMMY_BLOCK as usize), false)?.is_none() {
+                if arena.allocate(working, 1, Some(DUMMY_BLOCK as usize))?.is_none() {
                     bail!("cannot reserve the padding state block");
                 }
                 Some(StateGroups {
@@ -106,7 +106,7 @@ impl KvCache {
             None => None,
         };
         for &page in &cfg.reserved_pages {
-            if arena.allocate(group, 1, Some(page as usize), false)?.is_none() {
+            if arena.allocate(group, 1, Some(page as usize))?.is_none() {
                 bail!("cannot reserve KV page {page}");
             }
         }
@@ -187,6 +187,10 @@ impl KvCache {
             wants: Vec::new(),
         });
         Ok(())
+    }
+
+    pub(crate) fn has_media_cache(&self) -> bool {
+        self.mm.is_some()
     }
 
     /// Encoded media rows a slot holds (1 without media slots).
@@ -530,7 +534,7 @@ impl KvCache {
         if self.prefix.is_none() {
             return Ok(media);
         }
-        let retained = self.arena.slots(self.group, "retained")?;
+        let retained = self.arena.retained_slots(self.group)?;
         for &page in &retained {
             self.evict_page(page)?;
         }
@@ -562,7 +566,7 @@ impl KvCache {
                 return Ok(None);
             }
         }
-        let Some(slots) = self.arena.allocate(group, count, None, false)? else {
+        let Some(slots) = self.arena.allocate(group, count, None)? else {
             return Ok(None);
         };
         if self.prefix.is_some() {
@@ -573,6 +577,15 @@ impl KvCache {
             }
         }
         Ok(Some(slots))
+    }
+
+    /// Reserve the prompt and the first decode write in one allocation.
+    /// A page-aligned prompt needs one extra, initially unwritten, page.
+    pub(crate) fn reserve_handoff(&mut self, prompt_len: usize) -> Result<Option<Vec<u32>>> {
+        let count = (prompt_len + 1).div_ceil(self.page_size);
+        Ok(self.alloc(self.group, count)?.map(|pages| {
+            pages.into_iter().map(|page| page as u32).collect()
+        }))
     }
 
     /// Claim one page. With a prefix cache the page's previous tenant is
@@ -829,7 +842,7 @@ impl KvCache {
                 _ => bail!("media item {id} is held but gone"),
             }
         }
-        let live: std::collections::BTreeSet<usize> = self.arena.slots(m.group, "live")?.into_iter().collect();
+        let live: std::collections::BTreeSet<usize> = self.arena.live_slots(m.group)?.into_iter().collect();
         let mut slots = std::collections::BTreeSet::new();
         let (mut held, mut idle) = (0, 0);
         for (id, item) in m.slots.items.iter().enumerate() {
@@ -882,7 +895,7 @@ impl KvCache {
                 bail!("reserved page {p} is in a page table");
             }
         }
-        let live = self.arena.slots(self.group, "live")?;
+        let live = self.arena.live_slots(self.group)?;
         let mut is_live = vec![false; self.num_pages];
         for &p in &live {
             is_live[p] = true;
@@ -916,7 +929,7 @@ impl KvCache {
             }
         }
         let live: std::collections::BTreeSet<usize> =
-            self.arena.slots(state.working, "live")?.into_iter().collect();
+            self.arena.live_slots(state.working)?.into_iter().collect();
         if live != owned {
             let leaked: Vec<_> = live.difference(&owned).collect();
             let unowned: Vec<_> = owned.difference(&live).collect();
